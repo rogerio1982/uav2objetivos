@@ -17,6 +17,12 @@ t = 40   # tempo de simulação (não utilizado diretamente aqui)
 hmin = 30
 hmax = 100
 
+# Pesos para escalarização (prioridade de objetivos)
+# w_users para usuários conectados (normalizado por s)
+# w_tp para throughput total (normalizado por 1e9 = Gbps)
+w_users = 0.5
+w_tp = 0.5
+
 def make_users() -> list:
 
     np.random.seed(42)
@@ -73,37 +79,151 @@ def evaluate_set(alluav: list, users: list) -> tuple:
             total_throughput += float(best_ch[0])
     return on, total_throughput
 
-def greedy_place(users: list, k: int):
+def greedy_place_optimized(users: list, k: int):
+    """Versão otimizada do greedy com melhor complexidade"""
     placed = []
-    # estatísticas de evolução por passo (após cada UAV colocado)
-    gen_list = []
-    thr_list = []
-    users_list = []
-    # grade de candidatos
-    steps = 6
-    xs = np.linspace(0, areax, steps)
-    ys = np.linspace(0, areay, steps)
-    hs = np.linspace(hmin, hmax, 4)
+    gen_list, thr_list, users_list = [], [], []
+    
+    # Grade adaptativa: mais densa no início, mais esparsa depois
+    def get_grid_density(step):
+        if step < 2:  # Primeiros UAVs: grade mais densa
+            return 8, 8, 5
+        elif step < 4:  # UAVs intermediários: grade média
+            return 6, 6, 4
+        else:  # Últimos UAVs: grade esparsa
+            return 4, 4, 3
+    
+    # Pré-computação: agrupa usuários por região para otimização
+    user_regions = {}
+    for u in users:
+        region_x = int(u.X // (areax / 4))  # Divide em 4x4 regiões
+        region_y = int(u.Y // (areay / 4))
+        key = (region_x, region_y)
+        if key not in user_regions:
+            user_regions[key] = []
+        user_regions[key].append(u)
+    
     for idx in range(k):
-        best_gain = (-1, -1.0)
+        best_metric = -1.0
+        best_on = -1
+        best_tp = -1.0
         best_uav = None
+        
+        # Grade adaptativa baseada no passo
+        steps_x, steps_y, steps_h = get_grid_density(idx)
+        xs = np.linspace(0, areax, steps_x)
+        ys = np.linspace(0, areay, steps_y)
+        hs = np.linspace(hmin, hmax, steps_h)
+        
+        # Otimização: avaliação incremental
+        current_connected = set()
+        current_throughput = 0.0
+        
+        # Ordena candidatos por potencial (heurística)
+        candidates = []
         for x in xs:
             for y in ys:
                 for h in hs:
-                    cand = build_uav(idx, float(x), float(y), float(h))
-                    current = placed + [cand]
-                    on, tp = evaluate_set(current, users)
-                    # ordena por (usuarios, throughput)
-                    gain = (on, tp)
-                    if gain > best_gain:
-                        best_gain = gain
-                        best_uav = cand
+                    # Verificação rápida de separação mínima
+                    too_close = False
+                    for existing in placed:
+                        dist = np.sqrt((x - existing.X)**2 + (y - existing.Y)**2)
+                        if dist < 120.0:  # MIN_UAV_SEPARATION
+                            too_close = True
+                            break
+                    if not too_close:
+                        # Heurística: prioriza posições com mais usuários próximos
+                        nearby_users = 0
+                        region_x = int(x // (areax / 4))
+                        region_y = int(y // (areay / 4))
+                        for dx in [-1, 0, 1]:
+                            for dy in [-1, 0, 1]:
+                                key = (region_x + dx, region_y + dy)
+                                if key in user_regions:
+                                    nearby_users += len(user_regions[key])
+                        
+                        candidates.append((nearby_users, x, y, h))
+        
+        # Ordena por heurística (mais usuários próximos primeiro)
+        candidates.sort(reverse=True)
+        
+        # Avalia apenas os melhores candidatos (early stopping)
+        max_candidates = min(len(candidates), 20)  # Limita avaliação
+        
+        for _, x, y, h in candidates[:max_candidates]:
+            cand = build_uav(idx, float(x), float(y), float(h))
+            current = placed + [cand]
+            
+            # Avaliação otimizada: só avalia usuários não conectados
+            on, tp = evaluate_set_fast(current, users, current_connected)
+            
+            # Escalarização
+            scalar = w_users * (on / s) + w_tp * (tp / 1e9)
+            
+            if scalar > best_metric or (abs(scalar - best_metric) < 1e-12 and 
+                                      (on > best_on or (on == best_on and tp > best_tp))):
+                best_metric = scalar
+                best_on = on
+                best_tp = tp
+                best_uav = cand
+        
+        if best_uav is None:
+            # Fallback: coloca em posição aleatória se não encontrou candidato válido
+            x = np.random.uniform(0, areax)
+            y = np.random.uniform(0, areay)
+            h = np.random.uniform(hmin, hmax)
+            best_uav = build_uav(idx, x, y, h)
+            current = placed + [best_uav]
+            best_on, best_tp = evaluate_set(current, users)
+        
         placed.append(best_uav)
         gen_list.append(idx + 1)
-        users_list.append(best_gain[0])
-        thr_list.append(best_gain[1] / 1e6)
-        print(f"Greedy: adicionado UAV {idx} em ({best_uav.X:.1f}, {best_uav.Y:.1f}, h={best_uav.H:.1f}) -> usuários={best_gain[0]}, throughput={best_gain[1]/1e6:.2f} Mbps")
+        users_list.append(best_on)
+        thr_list.append(best_tp / 1e6)
+        print(f"Greedy: adicionado UAV {idx} em ({best_uav.X:.1f}, {best_uav.Y:.1f}, h={best_uav.H:.1f}) -> usuários={best_on}, throughput={best_tp/1e6:.2f} Mbps")
+    
     return placed, gen_list, thr_list, users_list
+
+def evaluate_set_fast(uavs: list, users: list, already_connected: set = None):
+    """Versão otimizada da avaliação - só avalia usuários não conectados"""
+    if already_connected is None:
+        already_connected = set()
+    
+    on = 0
+    total_throughput = 0.0
+    
+    for u in users:
+        if u.ID in already_connected:
+            continue
+            
+        best_dr = 0.0
+        best_uav = None
+        
+        for uav in uavs:
+            if not uav.D:  # D indica se está ativo/conectado
+                continue
+                
+            # Cálculo de distância 3D
+            d_3d = np.sqrt((u.X - uav.X)**2 + (u.Y - uav.Y)**2 + (u.height - uav.height)**2)
+            
+            if d_3d <= uav.Cob:
+                # Cálculo do canal
+                DR, CQI, SINR, PRX, I, RB_needed = calculate_channel(u, uav, uavs)
+                
+                if DR > best_dr and RB_needed <= uav.PRB_F:
+                    best_dr = DR
+                    best_uav = uav
+        
+        if best_dr > 0:
+            on += 1
+            total_throughput += best_dr
+            already_connected.add(u.ID)
+    
+    return on, total_throughput
+
+def greedy_place(users: list, k: int):
+    """Wrapper para manter compatibilidade - usa versão otimizada"""
+    return greedy_place_optimized(users, k)
 
 def plot_results(alluav: list, users: list, gen_list=None, thr_list=None, users_list=None):
     out_dir = 'image_greedy'
